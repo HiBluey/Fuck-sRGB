@@ -1,4 +1,6 @@
 #include "edge-gamma-core.h"
+#include "tray-settings.h"
+#include "browser-helper.h"
 
 constexpr wchar_t title[] = L"Fuck sRGB";
 constexpr wchar_t windowClass[] = L"Codex.SdrGamma.Tray.1";
@@ -7,6 +9,7 @@ constexpr UINT iconMessage = WM_APP + 1;
 constexpr UINT doneMessage = WM_APP + 2;
 constexpr UINT firstMode = 100;
 constexpr UINT exitCommand = 110;
+constexpr UINT startupCommand = 111;
 constexpr UINT iconResource = 101;
 constexpr const wchar_t* modes[] = {
     L"Native", L"Gamma2.2", L"Gamma2.4", L"Linear"
@@ -57,7 +60,7 @@ public:
             MessageBoxW(nullptr, error_.c_str(), title, MB_OK | MB_ICONWARNING);
         if (!addIcon()) fail(L"Add tray icon");
         if (!SetTimer(hwnd_, 1, 2000, nullptr)) fail(L"Start display monitoring");
-        startWork(current_.mode, false);
+        syncOrRestore();
 
         MSG msg{};
         int status;
@@ -80,7 +83,10 @@ private:
     UINT taskbarCreated_{};
     Patcher patcher_;
     EdgeSync edge_{patcher_.session};
+    ChromeCompanion chrome_;
     Current current_{};
+    Mode pending_ = savedMode();
+    LSTATUS saveError_ = ERROR_SUCCESS;
     Current result_{};
     HdrState hdr_ = HdrState::Unavailable;
     bool busy_ = false;
@@ -120,11 +126,13 @@ private:
         else if (current_.mode == Mode::LegacyGamma26) status = L"Legacy gamma active";
         const wchar_t* edge = L"";
         if (hdr_ == HdrState::Active) {
-            if (edgeError_ || edgeStatus_.skipped) edge = L" | Edge sync incomplete";
+            if (browserRunning()) edge = L"";
+            else if (edgeError_ || edgeStatus_.skipped) edge = L" | Edge sync incomplete";
             else if (edgeStatus_.synced) edge = L" | Edge synced";
             else if (edgeStatus_.waiting) edge = L" | Waiting for Edge GPU";
         }
-        swprintf_s(info.szTip, L"%ls · %ls%ls", title, status, edge);
+        _snwprintf_s(info.szTip, _TRUNCATE, L"%ls · %ls%ls%ls%ls", title, status, edge,
+                     chrome_.status.empty() ? L"" : L" | ", chrome_.status.c_str());
     }
 
     bool addIcon() const {
@@ -187,6 +195,13 @@ private:
                         !error_.empty() ? L"DWM verification failed" : L"Select a mode to replace legacy gamma");
         }
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+        UINT startupFlags = MF_STRING;
+        try {
+            if (startup::Task().enabled()) startupFlags |= MF_CHECKED;
+        } catch (...) {
+            startupFlags |= MF_GRAYED;
+        }
+        AppendMenuW(popup, startupFlags, startupCommand, L"Start with Windows");
         AppendMenuW(popup, MF_STRING, exitCommand, L"Exit");
         SetForegroundWindow(hwnd_);
         auto command = TrackPopupMenuEx(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -196,28 +211,57 @@ private:
         if (command) PostMessageW(hwnd_, WM_COMMAND, command, 0);
     }
 
+    void syncOrRestore() {
+        if (pending_ != Mode::Unknown && hdr_ == HdrState::Active) {
+            if (current_.mode == Mode::Unknown) refresh();
+            if (current_.mode != Mode::Unknown && current_.mode != pending_) {
+                startWork(pending_, true);
+                return;
+            }
+            if (current_.mode == pending_) pending_ = Mode::Unknown;
+        }
+        startWork(current_.mode, false);
+    }
+
+    static LSTATUS remember(Mode mode) {
+        DWORD value = index(mode);
+        return RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, L"Mode", REG_DWORD,
+                                     &value, sizeof(value));
+    }
+
+    void reportSaveError(LSTATUS status) {
+        if (status != ERROR_SUCCESS)
+            MessageBoxW(hwnd_, errorText({L"Save tray settings", DWORD(status)}).c_str(), title, MB_ICONWARNING);
+    }
+
+    bool attempted_ = false;
     void startWork(Mode mode, bool changeDwm) {
         if (busy_) return;
         const auto before = current_;
         busy_ = true;
         switching_ = changeDwm;
+        attempted_ = false;
+        saveError_ = ERROR_SUCCESS;
+        const bool saveSelection = changeDwm && pending_ == Mode::Unknown;
         workerError_.clear();
         if (changeDwm) updateTooltip();
         try {
-            worker_ = std::thread([this, mode, before, changeDwm] {
+            worker_ = std::thread([this, mode, before, changeDwm, saveSelection] {
                 result_ = before;
                 edgeResult_ = {};
                 edgeResultError_ = false;
                 if (changeDwm && detectHdr() == HdrState::Active) {
+                    attempted_ = true;
                     try {
                         result_ = patcher_.set(mode);
+                        if (saveSelection && result_.mode == mode) saveError_ = remember(mode);
                     } catch (const Failure& error) {
                         workerError_ = errorText(error);
                     } catch (...) {
                         workerError_ = L"Could not apply the gamma mode.";
                     }
                 }
-                if (workerError_.empty()) {
+                if (workerError_.empty() && !browserRunning()) {
                     try {
                         edgeResult_ = edge_.sync(detectHdr() == HdrState::Active ? result_.mode : Mode::Srgb);
                     } catch (...) {
@@ -235,7 +279,9 @@ private:
 
     void select(Mode mode) {
         refreshHdr();
-        if (hdr_ != HdrState::Active || mode == current_.mode || current_.mode == Mode::Unknown) return;
+        if (busy_ || hdr_ != HdrState::Active || current_.mode == Mode::Unknown) return;
+        pending_ = Mode::Unknown;
+        if (mode == current_.mode) return reportSaveError(remember(mode));
         startWork(mode, true);
     }
 
@@ -255,13 +301,23 @@ private:
             const auto command = LOWORD(wp);
             if (command >= firstMode && command < firstMode + selectableCount)
                 select(static_cast<Mode>(command - firstMode));
-            else if (command == exitCommand)
+            else if (command == startupCommand) {
+                try {
+                    startup::Task().toggle();
+                } catch (const Failure& e) {
+                    MessageBoxW(hwnd_, errorText(e).c_str(), title, MB_ICONERROR);
+                } catch (...) {
+                    MessageBoxW(hwnd_, L"Could not change startup settings.", title, MB_ICONERROR);
+                }
+            } else if (command == exitCommand)
                 DestroyWindow(hwnd_);
             return 0;
         }
         case doneMessage:
             if (!worker_.joinable()) return 0;
             worker_.join();
+            if (attempted_) pending_ = Mode::Unknown;
+            reportSaveError(saveError_);
             busy_ = switching_ = false;
             edgeStatus_ = edgeResult_;
             edgeError_ = edgeResultError_;
@@ -274,6 +330,8 @@ private:
                 updateTooltip();
                 MessageBoxW(nullptr, workerError_.c_str(), title, MB_OK | MB_ICONERROR);
             }
+            chrome_.sync(hwnd_, hdr_ == HdrState::Active && current_.mode == Mode::Gamma22);
+            updateTooltip();
             return 0;
         case WM_TIMER:
             refreshHdr();
@@ -282,7 +340,7 @@ private:
                     refresh();
                     updateTooltip();
                 }
-                startWork(current_.mode, false);
+                syncOrRestore();
             }
             return 0;
         case WM_DISPLAYCHANGE:

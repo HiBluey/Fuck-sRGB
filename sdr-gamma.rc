@@ -1,4 +1,6 @@
 101 ICON "sdr-gamma.ico"
+103 RCDATA "build/chrome-companion.exe"
+104 RCDATA "build/up/browser-gamma-fix-0.9.2/LICENSE"
 102 RCDATA "browser-gamma-src/browser-gamma-fix-0.8.0/LICENSE"
 
 1 VERSIONINFO
